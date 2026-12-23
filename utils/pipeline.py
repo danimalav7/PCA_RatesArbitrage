@@ -5,7 +5,9 @@
 # run_daily.py and run_backtest.py to avoid code duplication.
 #
 # Steps:
-#   1. Fetch EOD rates from FRED
+#   1. Fetch EOD rates from FRED, then gap-fill the latest dates from
+#      Treasury.gov (FRED values always take precedence — see
+#      data/fetch_rates.fill_recent_gaps)
 #   2. Compute rolling PCA residuals + cumulative variance Series
 #   3. Compute rolling ADF stationarity windows (120/180/252d)
 #   4. Compute rolling KPSS (252d and 180d)
@@ -22,7 +24,7 @@ import pandas as pd
 import logging
 import config
 
-from data.fetch_rates import FetchRates
+from data.fetch_rates import FetchRates, fill_recent_gaps, StaleDataError
 from analytics.pca import compute_pca_residuals
 from analytics.stationarity import (
     compute_rolling_adf,
@@ -152,6 +154,7 @@ def build_pipeline_inputs(
     start_date: str = config.START_DATE,
     end_date: str = None,
     mode: str = config.MODE,
+    stale_data_action: str = None,
 ) -> dict:
     """
     Run the shared data pipeline and return all computed inputs.
@@ -168,6 +171,10 @@ def build_pipeline_inputs(
         End date in 'YYYY-MM-DD' format. Default: today.
     mode : str
         Data mode. Default: config.MODE. Only 'EOD' implemented.
+    stale_data_action : {'warn', 'abort'}, optional
+        What to do if rates are still stale after the Treasury gap-fill.
+        Default: config.STALE_DATA_ACTION ('abort'). run_backtest.py and
+        run_sensitivity.py pass 'warn'.
 
     Returns
     -------
@@ -188,6 +195,9 @@ def build_pipeline_inputs(
 
     Raises
     ------
+    StaleDataError
+        (subclass of RuntimeError) If rates are stale after gap-fill and
+        stale_data_action is 'abort'. Re-raised as-is, not wrapped.
     RuntimeError
         If any pipeline step fails. Logs the error before raising.
     """
@@ -207,6 +217,24 @@ def build_pipeline_inputs(
               f"({rates_data['Date'].iloc[0]} → "
               f"{rates_data['Date'].iloc[-1]})")
         logger.info("Step 1 complete: %d trading days", len(rates_data))
+
+        # Step 1b: Gap-fill recent dates from Treasury.gov.
+        # FRED overrides Treasury: values filled here exist only for this run;
+        # FRED is re-fetched in full every run, so its values replace these
+        # as soon as FRED publishes them. Non-NaN FRED values are never touched.
+        rates_data = fill_recent_gaps(
+            rates_data,
+            end_date=end_date,
+            stale_data_action=stale_data_action,
+            alert_fn=lambda subject, body: send_alert(subject, body, mode=mode),
+        )
+        treasury_dates = rates_data.attrs.get('source_treasury_dates', [])
+        if treasury_dates:
+            print(f"  Treasury gap-fill: "
+                  f"{', '.join(str(d.date()) for d in treasury_dates)} "
+                  f"→ last date {rates_data['Date'].iloc[-1]}")
+        else:
+            print("  Treasury gap-fill: no gaps filled")
 
         # Step 2: PCA residuals + cumulative variance
         logger.info("Step 2: Computing rolling PCA residuals...")
@@ -299,6 +327,8 @@ def build_pipeline_inputs(
             'auction_calendar':        auction_calendar,
         }
 
+    except StaleDataError:
+        raise   # already logged + alerted in fill_recent_gaps; caller exits cleanly
     except Exception as e:
         logger.error("Pipeline failed at step: %s", str(e), exc_info=True)
         raise RuntimeError(f"Pipeline failed: {e}") from e

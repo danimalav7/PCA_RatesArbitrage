@@ -446,6 +446,7 @@ def main():
         start_date=config.START_DATE,
         end_date=None,
         mode=config.MODE,
+        stale_data_action='warn',   # historical run — never abort on stale data
     )
     print("  Pipeline inputs ready.\n")
 

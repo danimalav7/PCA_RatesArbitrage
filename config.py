@@ -10,6 +10,66 @@ MODE        = 'EOD'           # 'EOD' | 'intraday' | '5day'
 START_DATE  = '2005-12-01'   # ensures first valid Z-score by Mar 2006
 END_DATE    = None            # None = today
 
+# ── Treasury.gov gap-fill (Sprint H1) ─────────────────────────────────────────
+# FRED is the primary source. FRED publishes the DGS* series with a lag of
+# roughly one business day, so after the FRED fetch any missing recent dates
+# (and NaN tenors on FRED's last date) are filled from the Treasury.gov Daily
+# Par Yield Curve CSV — the same underlying data FRED republishes.
+# Gap-filled values live in memory only: every run re-fetches FRED in full, so
+# FRED values replace the Treasury values as soon as FRED publishes them.
+TREASURY_CSV_URL_TEMPLATE = (
+    'https://home.treasury.gov/resource-center/data-chart-center/'
+    'interest-rates/daily-treasury-rates.csv/{year}/all'
+    '?type=daily_treasury_yield_curve&field_tdr_date_value={year}'
+    '&page&_format=csv'
+)
+# Treasury CSV column → our tenor name. Columns not listed here
+# ("1.5 Month", "2 Mo", "4 Mo", "20 Yr") are dropped.
+TREASURY_TENOR_MAP = {
+    '1 Mo':  '1Mo',
+    '3 Mo':  '3Mo',
+    '6 Mo':  '6Mo',
+    '1 Yr':  '1Yr',
+    '2 Yr':  '2Yr',
+    '3 Yr':  '3Yr',
+    '5 Yr':  '5Yr',
+    '7 Yr':  '7Yr',
+    '10 Yr': '10Yr',
+    '30 Yr': '30Yr',
+}
+TREASURY_TIMEOUT_S        = 15       # per-request timeout (seconds)
+TREASURY_MAX_ATTEMPTS     = 3        # attempts per CSV download, exponential backoff
+TREASURY_PUBLISH_HOUR_ET  = 16       # before 16:00 ET, today's curve is not expected yet
+OVERLAP_CHECK_DAYS        = 3        # last N dates present in both sources are compared
+OVERLAP_TOLERANCE         = 0.00005  # 0.5 bp in decimal — larger diff → WARNING + alert
+
+# ── Per-cell merge: FRED → Treasury → limited ffill (Sprint H2) ──────────────
+# Applied only to the last GAPFILL_LOOKBACK_BDAYS business days (plus any dates
+# after FRED's last date); older rows are never modified.
+GAPFILL_LOOKBACK_BDAYS    = 30   # window (business days back from expected last
+                                 # business day) in which NaN FRED tenors are
+                                 # filled from Treasury
+MAX_FFILL_TENORS_PER_DATE = 2    # last resort: up to this many tenors per date,
+                                 # missing in BOTH sources, may be forward-filled
+                                 # 1 day from a real previous value (WARNING +
+                                 # alert). More missing → date treated as missing;
+                                 # a whole curve is never forward-filled
+MAX_RATE_FFILL_BDAYS      = 3    # FedFunds/SOFR forward-filled at most this many
+                                 # business days beyond their last published value
+                                 # (EFFR/SOFR for day T publish the next morning);
+                                 # beyond → NaN + WARNING
+
+# ── Stale data guard ──────────────────────────────────────────────────────────
+# After gap-fill, if the last date is still before the expected last business
+# day, Treasury is re-tried STALE_RETRY_ATTEMPTS times STALE_RETRY_WAIT_S apart,
+# then an alert is sent and an ERROR logged.
+#   'abort' → stop the run without producing a report (default; run_daily.py)
+#   'warn'  → continue with the stale data (run_backtest.py / run_sensitivity.py
+#             always pass 'warn' explicitly)
+STALE_DATA_ACTION    = 'abort'      # 'warn' | 'abort'
+STALE_RETRY_ATTEMPTS = 3
+STALE_RETRY_WAIT_S   = 60
+
 # ── PCA ───────────────────────────────────────────────────────────────────────
 # Approach: PCA on yield LEVELS with vol-normalization (practitioner standard)
 #   - Yields are I(1) non-stationary individually but cointegrated cross-sectionally
@@ -313,6 +373,28 @@ def config_validate():
         errors.append(
             "EXCLUDED_TENORS excludes all tenors — "
             "strategy would generate no signals."
+        )
+
+    if STALE_DATA_ACTION not in ('warn', 'abort'):
+        errors.append(
+            f"STALE_DATA_ACTION ({STALE_DATA_ACTION!r}) must be 'warn' or 'abort'."
+        )
+
+    for name, val, lo in [('GAPFILL_LOOKBACK_BDAYS', GAPFILL_LOOKBACK_BDAYS, 1),
+                          ('MAX_FFILL_TENORS_PER_DATE', MAX_FFILL_TENORS_PER_DATE, 0),
+                          ('MAX_RATE_FFILL_BDAYS', MAX_RATE_FFILL_BDAYS, 0)]:
+        if not isinstance(val, int) or isinstance(val, bool) or val < lo:
+            errors.append(f"{name} ({val!r}) must be an integer >= {lo}.")
+    if isinstance(MAX_FFILL_TENORS_PER_DATE, int) and MAX_FFILL_TENORS_PER_DATE >= len(TENORS):
+        errors.append(
+            f"MAX_FFILL_TENORS_PER_DATE ({MAX_FFILL_TENORS_PER_DATE}) must be < "
+            f"{len(TENORS)} — a whole curve must never be forward-filled."
+        )
+
+    unmapped = set(TENORS) - set(TREASURY_TENOR_MAP.values())
+    if unmapped:
+        errors.append(
+            f"TREASURY_TENOR_MAP does not cover tenors: {sorted(unmapped)}."
         )
 
     if errors:
