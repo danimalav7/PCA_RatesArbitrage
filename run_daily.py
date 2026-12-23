@@ -31,7 +31,9 @@ from data.auction import fetch_auction_calendar, get_auction_suppression_flag
 
 
 def main():
+    import sys
     from utils.pipeline import setup_logging, build_pipeline_inputs, send_alert
+    from data.fetch_rates import StaleDataError
 
     # Initialise logging
     log_path = setup_logging(log_dir='logs', log_file='daily.log')
@@ -52,6 +54,15 @@ def main():
             end_date=None,
             mode=config.MODE,
         )
+    except StaleDataError as e:
+        # Alert already sent and ERROR logged inside fill_recent_gaps().
+        print(f"\n{'='*60}")
+        print("✗ ABORTED — stale rates data, no report generated.")
+        print(f"  {e}")
+        print("  Set config.STALE_DATA_ACTION = 'warn' to run anyway.")
+        print(f"  Log: {log_path}")
+        print(f"{'='*60}\n")
+        sys.exit(1)
     except RuntimeError as e:
         send_alert(
             subject="PIPELINE FAILURE — daily runner",
