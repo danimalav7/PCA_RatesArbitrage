@@ -10,7 +10,7 @@
 #   - Produces terminal table, CSV, and HTML Plotly chart
 #
 # Usage:
-#   python run_sensitivity.py
+#   python run_sensitivity.py [--refresh-history | --no-cache]
 #
 # Output:
 #   reports/output/sensitivity_z_threshold.csv
@@ -29,7 +29,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import config
-from utils.pipeline import setup_logging, build_pipeline_inputs
+from utils.pipeline import setup_logging, build_pipeline_inputs, parse_cache_args
 from backtest.engine import run_backtest
 from data.auction import get_auction_suppression_flag
 
@@ -424,6 +424,7 @@ def save_html_chart(results_list: list, output_dir: str) -> str:
 
 
 def main():
+    cache_mode = parse_cache_args('PCA Rates Arbitrage — Z_ENTRY_THRESHOLD sensitivity sweep')
     log_path = setup_logging(log_dir='logs', log_file='sensitivity.log')
 
     print(f"\n{'='*60}")
@@ -443,10 +444,11 @@ def main():
     # Build once and reuse to avoid re-fetching data 5 times.
     print("Step 1: Building pipeline inputs (runs once for all thresholds)...")
     inputs = build_pipeline_inputs(
-        start_date=config.START_DATE,
+        start_date=config.RATES_START_DATE,
         end_date=None,
         mode=config.MODE,
         stale_data_action='warn',   # historical run — never abort on stale data
+        cache_mode=cache_mode,
     )
     print("  Pipeline inputs ready.\n")
 

@@ -8,7 +8,7 @@
 # All parameters are read from config.py.
 #
 # Usage:
-#   python run_backtest.py
+#   python run_backtest.py [--refresh-history | --no-cache]
 # ============================================================================
 
 import datetime as dt
@@ -24,7 +24,10 @@ def main():
     import os
     import pickle
     import sys
-    from utils.pipeline import setup_logging, build_pipeline_inputs, send_alert
+    from utils.pipeline import (setup_logging, build_pipeline_inputs, send_alert,
+                                parse_cache_args)
+
+    cache_mode = parse_cache_args('PCA Rates Arbitrage — backtest runner')
 
     # Initialise logging
     log_path = setup_logging(log_dir='logs', log_file='backtest.log')
@@ -41,10 +44,11 @@ def main():
     try:
         # Steps 1-9: shared pipeline
         inputs = build_pipeline_inputs(
-            start_date=config.START_DATE,
+            start_date=config.RATES_START_DATE,
             end_date=None,
             mode=config.MODE,
             stale_data_action='warn',   # historical run — never abort on stale data
+            cache_mode=cache_mode,
         )
     except RuntimeError as e:
         send_alert(

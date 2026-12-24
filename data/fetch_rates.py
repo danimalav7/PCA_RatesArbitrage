@@ -41,14 +41,97 @@ _FRED_SERIES = {
     'FedFunds': 'DFF',
 }
 _FRED_BASE = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id='
+_FRED_API_URL = 'https://api.stlouisfed.org/fred/series/observations'
+
+
+class FredFetchError(RuntimeError):
+    """FRED could not be fetched (HTTP/network error after all retries, or an
+    unusable response). Messages never contain the API key."""
+
+
+# ── FRED request hardening (Sprint H3) ───────────────────────────────────────
+# What is requested is unchanged (same series); only how: one Session with a
+# descriptive User-Agent, retries on 403/429/5xx/connection errors, pacing
+# between series, optional official API when FRED_API_KEY is set.
+_fred_session = None
+
+
+def _get_fred_session() -> requests.Session:
+    global _fred_session
+    if _fred_session is None:
+        _fred_session = requests.Session()
+        # No environment-derived request state: trust_env=False stops requests
+        # from reading ~/.netrc (Authorization header) and *_PROXY / CA-bundle
+        # env vars. Only the fixed User-Agent is added to the default headers.
+        _fred_session.trust_env = False
+        _fred_session.headers.update({'User-Agent': config.FRED_USER_AGENT})
+    return _fred_session
+
+
+def _redact(text: str, key) -> str:
+    return text.replace(key, '***') if key else text
+
+
+def _fred_get(url: str, params: dict, series_id: str, api_key=None) -> requests.Response:
+    """GET with retries. Retries HTTP 403/429/5xx and connection/timeout errors
+    up to config.FRED_MAX_ATTEMPTS attempts, waiting config.FRED_RETRY_WAITS_S.
+    Raises FredFetchError (key-free message, no chained exception)."""
+    session = _get_fred_session()
+    attempts = config.FRED_MAX_ATTEMPTS
+    last = ''
+    for attempt in range(1, attempts + 1):
+        retryable = False
+        try:
+            resp = session.get(url, params=params, timeout=config.FRED_TIMEOUT_S)
+            status = resp.status_code
+            if status == 200:
+                return resp
+            last = f"HTTP {status}"
+            retryable = status in config.FRED_RETRY_STATUS or 500 <= status < 600
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last = f"{type(e).__name__}: {_redact(str(e), api_key)}"
+            retryable = True
+        except requests.RequestException as e:
+            last = f"{type(e).__name__}: {_redact(str(e), api_key)}"
+        if not retryable or attempt == attempts:
+            break
+        wait = config.FRED_RETRY_WAITS_S[attempt - 1]
+        logger.warning("FRED %s: attempt %d/%d failed (%s) — retrying in %ss",
+                       series_id, attempt, attempts, last, wait)
+        time.sleep(wait)
+    raise FredFetchError(
+        f"FRED {series_id}: failed after {attempt} attempt(s) — last error: {last}")
 
 
 def _fetch_fred_series(series_id: str, start_date: str, end_date: str) -> pd.Series:
-    url  = _FRED_BASE + series_id
-    resp = requests.get(url, timeout=30)
-    resp.raise_for_status()
-    df = pd.read_csv(io.StringIO(resp.text))
-    df.columns = ['Date', 'value']
+    """One FRED series as a decimal Series indexed by Date. Uses the official
+    API (api.stlouisfed.org, JSON) if env FRED_API_KEY is set, else
+    fredgraph.csv with cosd=. Both return the same shape."""
+    import os
+    api_key = os.environ.get('FRED_API_KEY') or None
+    if api_key:
+        params = {'series_id': series_id, 'api_key': api_key, 'file_type': 'json'}
+        if start_date:
+            params['observation_start'] = pd.Timestamp(start_date).strftime('%Y-%m-%d')
+        resp = _fred_get(_FRED_API_URL, params, series_id, api_key)
+        try:
+            obs = resp.json()['observations']
+        except (ValueError, KeyError, TypeError):
+            raise FredFetchError(f"FRED {series_id}: API response is not valid "
+                                 f"observations JSON") from None
+        df = pd.DataFrame(obs, columns=['date', 'value']).rename(columns={'date': 'Date'})
+    else:
+        params = {'cosd': pd.Timestamp(start_date).strftime('%Y-%m-%d')} if start_date else None
+        resp = _fred_get(_FRED_BASE + series_id, params, series_id)
+        try:
+            df = pd.read_csv(io.StringIO(resp.text))
+        except Exception:
+            df = pd.DataFrame()
+        if df.shape[1] != 2 or not str(df.columns[0]).lower().endswith('date'):
+            # e.g. a CDN block page served with HTTP 200
+            raise FredFetchError(f"FRED {series_id}: response is not a FRED CSV "
+                                 f"(content-type {resp.headers.get('content-type')})")
+        df.columns = ['Date', 'value']
     df['Date']  = pd.to_datetime(df['Date'])
     df['value'] = pd.to_numeric(df['value'], errors='coerce') / 100.0  # pct → decimal
     df = df.set_index('Date')['value'].sort_index()
@@ -61,7 +144,9 @@ def _fetch_fred_series(series_id: str, start_date: str, end_date: str) -> pd.Ser
 
 def _fetch_rates_fred(start_date: str, end_date: str) -> pd.DataFrame:
     frames = {}
-    for tenor, series_id in _FRED_SERIES.items():
+    for i, (tenor, series_id) in enumerate(_FRED_SERIES.items()):
+        if i:
+            time.sleep(config.FRED_SERIES_GAP_S)       # pace series requests
         frames[tenor] = _fetch_fred_series(series_id, start_date, end_date)
     df = pd.DataFrame(frames).dropna(how='all')
     df = df.reset_index().rename(columns={'index': 'Date'})
@@ -105,7 +190,8 @@ def FetchRates(
     Parameters
     ----------
     start_date : str, optional
-        Start date in 'YYYY-MM-DD' format. Defaults to config.START_DATE.
+        Start date in 'YYYY-MM-DD' format (None = full FRED history; the
+        pipeline passes config.RATES_START_DATE).
     end_date : str, optional
         End date in 'YYYY-MM-DD' format. Defaults to today.
     mode : str
@@ -210,10 +296,10 @@ def FetchRates(
 # date(s) are often missing at EOD run time. fill_recent_gaps() fills ONLY the
 # missing dates/cells from the Treasury.gov Daily Par Yield Curve CSV.
 #
-# FRED overrides Treasury: gap-filled values exist only in memory for the
-# current run. Every run re-fetches FRED in full, so once FRED publishes a
-# date, the FRED value is used and Treasury is no longer consulted for it.
-# A non-NaN FRED value is never overwritten.
+# A non-NaN FRED value is never overwritten. Since Sprint H3 the result is
+# persisted by data/rates_cache.py: cached 'treasury' cells are kept (Treasury
+# yields are final, validated against FRED once it publishes); 'ffill' cells
+# are replaced as soon as FRED has a real value.
 # ============================================================================
 
 _ET = ZoneInfo('America/New_York')
@@ -555,6 +641,24 @@ def _fill_rates(df: pd.DataFrame, window_start: pd.Timestamp, hol) -> dict:
     return filled
 
 
+def gapfill_window(data_last: pd.Timestamp, end_date=None, now=None):
+    """
+    (expected_last, window_start, holidays) used by fill_recent_gaps().
+
+    window_start = GAPFILL_LOOKBACK_BDAYS business days ending at expected_last,
+    moved back to data_last + 1 day if the data ends earlier.
+    """
+    expected_last = expected_last_business_day(now=now, end_date=end_date)
+    data_last = pd.Timestamp(data_last)
+    hol = _bond_market_holidays(f'{min(data_last.year, expected_last.year) - 1}-01-01',
+                                f'{expected_last.year + 1}-12-31')
+    window_start = pd.Timestamp(np.busday_offset(
+        np.datetime64(expected_last.date(), 'D'),
+        -(config.GAPFILL_LOOKBACK_BDAYS - 1), roll='backward', holidays=hol))
+    window_start = min(window_start, data_last + pd.Timedelta(days=1))
+    return expected_last, window_start, hol
+
+
 def fill_recent_gaps(
     rates_df: pd.DataFrame,
     end_date=None,
@@ -590,8 +694,8 @@ def fill_recent_gaps(
     StaleDataError; 'warn' skips the retries, logs ERROR + alert, continues.
     FRED rows removed by rule 5 → WARNING + one alert.
 
-    FRED overrides Treasury: filled values exist only in memory for this run;
-    FRED is re-fetched in full every run and its values win once published.
+    Non-NaN input values (FRED, or cached cells when called from
+    data/rates_cache.py) are never overwritten.
 
     attrs on the result:
       source_treasury_dates : [Timestamp]       dates with ≥1 Treasury cell
@@ -611,14 +715,8 @@ def fill_recent_gaps(
     fred_df['Date'] = pd.to_datetime(fred_df['Date'])
     tenors = config.TENORS
 
-    expected_last = expected_last_business_day(now=now, end_date=end_date)
     fred_last = pd.Timestamp(fred_df['Date'].max())
-    hol = _bond_market_holidays(f'{min(fred_last.year, expected_last.year) - 1}-01-01',
-                                f'{expected_last.year + 1}-12-31')
-    window_start = pd.Timestamp(np.busday_offset(
-        np.datetime64(expected_last.date(), 'D'),
-        -(config.GAPFILL_LOOKBACK_BDAYS - 1), roll='backward', holidays=hol))
-    window_start = min(window_start, fred_last + pd.Timedelta(days=1))
+    expected_last, window_start, hol = gapfill_window(fred_last, end_date=end_date, now=now)
 
     win = fred_df.loc[fred_df['Date'] >= window_start]
     fred_dates = set(win['Date'])

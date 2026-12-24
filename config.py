@@ -7,16 +7,53 @@
 
 # ── Data ──────────────────────────────────────────────────────────────────────
 MODE        = 'EOD'           # 'EOD' | 'intraday' | '5day'
-START_DATE  = '2005-12-01'   # ensures first valid Z-score by Mar 2006
+RATES_START_DATE = '2005-12-01'  # first date of the rates history (full FRED pull
+                                 # and cache rebuild); ensures first valid Z-score
+                                 # by Mar 2006
+START_DATE  = RATES_START_DATE   # alias kept for existing callers
 END_DATE    = None            # None = today
+
+# ── Incremental rates cache (Sprint H3) ───────────────────────────────────────
+# The finished rates history (after the H2 merge) is persisted in
+# RATES_CACHE_DIR as rates_history.parquet + rates_history_source.parquet
+# (per-cell provenance 'fred' | 'treasury' | 'ffill' | 'missing'). Warm runs
+# fetch FRED from the earliest of: the earliest 'ffill' or NaN ('missing') cell
+# in the last RATES_REPAIR_LOOKBACK_BDAYS business days, and RATES_OVERLAP_BDAYS
+# business days before the last cached date.
+# CLI: --refresh-history (full rebuild), --no-cache.
+import os as _os
+RATES_CACHE_DIR     = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                                    'data', 'cache')
+RATES_OVERLAP_BDAYS = 3      # business days of cached history re-fetched from FRED
+                             # on a warm run (validates 'treasury' cells, picks
+                             # up late FRED publications)
+RATES_REPAIR_LOOKBACK_BDAYS = 90    # 'ffill'/NaN cells (FedFunds + tenors) dated
+                                    # within this many business days of the last
+                                    # cached date are re-fetched from FRED each
+                                    # run; older ones no longer move the fetch
+                                    # start (one WARNING per run; repair them
+                                    # with --refresh-history)
+RATES_YIELD_BOUNDS  = (0.0, 0.20)   # decimal; cached values outside → cache invalid
+
+# ── FRED request hardening (Sprint H3) ────────────────────────────────────────
+FRED_USER_AGENT     = 'PCA_RatesArbitrage/1.0 (personal research)'  # fixed string;
+                                 # nothing from the environment is added to headers
+FRED_TIMEOUT_S      = 30         # per-request timeout (seconds)
+FRED_MAX_ATTEMPTS   = 4          # attempts per series (1 + 3 retries)
+FRED_RETRY_WAITS_S  = (2, 5, 10) # wait before retry 1, 2, 3 (seconds)
+FRED_RETRY_STATUS   = (403, 429) # retried HTTP statuses (plus all 5xx)
+FRED_SERIES_GAP_S   = 0.5        # pause between series requests (seconds)
+# Optional: env var FRED_API_KEY → official API (api.stlouisfed.org, JSON);
+# otherwise fredgraph.csv with cosd=. The key is never printed or logged.
 
 # ── Treasury.gov gap-fill (Sprint H1) ─────────────────────────────────────────
 # FRED is the primary source. FRED publishes the DGS* series with a lag of
 # roughly one business day, so after the FRED fetch any missing recent dates
 # (and NaN tenors on FRED's last date) are filled from the Treasury.gov Daily
 # Par Yield Curve CSV — the same underlying data FRED republishes.
-# Gap-filled values live in memory only: every run re-fetches FRED in full, so
-# FRED values replace the Treasury values as soon as FRED publishes them.
+# Since Sprint H3 the finished frame is cached (data/rates_cache.py): cached
+# 'treasury' cells are kept (Treasury yields are final) and only validated
+# against FRED; 'ffill' cells are replaced as soon as FRED has a value.
 TREASURY_CSV_URL_TEMPLATE = (
     'https://home.treasury.gov/resource-center/data-chart-center/'
     'interest-rates/daily-treasury-rates.csv/{year}/all'
@@ -390,6 +427,33 @@ def config_validate():
             f"MAX_FFILL_TENORS_PER_DATE ({MAX_FFILL_TENORS_PER_DATE}) must be < "
             f"{len(TENORS)} — a whole curve must never be forward-filled."
         )
+
+    # Sprint H3: rates cache + FRED hardening
+    try:
+        import pandas as _pd
+        _pd.Timestamp(RATES_START_DATE)
+    except Exception:
+        errors.append(f"RATES_START_DATE ({RATES_START_DATE!r}) is not a valid date.")
+    if not isinstance(RATES_CACHE_DIR, str) or not RATES_CACHE_DIR:
+        errors.append("RATES_CACHE_DIR must be a non-empty path string.")
+    for name, val, lo in [('RATES_OVERLAP_BDAYS', RATES_OVERLAP_BDAYS, 0),
+                          ('RATES_REPAIR_LOOKBACK_BDAYS', RATES_REPAIR_LOOKBACK_BDAYS, 1),
+                          ('FRED_MAX_ATTEMPTS', FRED_MAX_ATTEMPTS, 1)]:
+        if not isinstance(val, int) or isinstance(val, bool) or val < lo:
+            errors.append(f"{name} ({val!r}) must be an integer >= {lo}.")
+    if (isinstance(FRED_MAX_ATTEMPTS, int)
+            and len(FRED_RETRY_WAITS_S) != FRED_MAX_ATTEMPTS - 1):
+        errors.append(f"FRED_RETRY_WAITS_S needs FRED_MAX_ATTEMPTS-1 = "
+                      f"{FRED_MAX_ATTEMPTS - 1} waits, got {len(FRED_RETRY_WAITS_S)}.")
+    if any(not isinstance(w, (int, float)) or w < 0 for w in FRED_RETRY_WAITS_S):
+        errors.append(f"FRED_RETRY_WAITS_S ({FRED_RETRY_WAITS_S}) must be >= 0 seconds.")
+    for name, val in [('FRED_TIMEOUT_S', FRED_TIMEOUT_S),
+                      ('FRED_SERIES_GAP_S', FRED_SERIES_GAP_S)]:
+        if not isinstance(val, (int, float)) or val < 0:
+            errors.append(f"{name} ({val!r}) must be a number >= 0.")
+    lo_b, hi_b = RATES_YIELD_BOUNDS
+    if not lo_b < hi_b:
+        errors.append(f"RATES_YIELD_BOUNDS ({RATES_YIELD_BOUNDS}) must be (low, high), low < high.")
 
     unmapped = set(TENORS) - set(TREASURY_TENOR_MAP.values())
     if unmapped:

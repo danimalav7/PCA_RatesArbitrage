@@ -1,0 +1,10 @@
+# Packages imported directly by this project (versions as installed in .venv).
+# Python >= 3.11 (pandas 3; .venv uses 3.12.1). Install: pip install -r requirements.txt
+numpy==2.4.4
+pandas==3.0.3
+pyarrow==27.0.0        # parquet engine for the rates cache (data/cache/)
+requests==2.34.2
+statsmodels==0.14.6
+scikit-learn==1.8.0
+plotly==6.7.0
+ib_insync==0.9.86      # only for data/ibkr_feed.py (intraday mode)

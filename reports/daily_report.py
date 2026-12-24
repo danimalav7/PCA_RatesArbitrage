@@ -27,6 +27,7 @@
 # All Plotly charts use plotly_white template.
 # ============================================================================
 
+import logging
 import math
 import os
 import datetime as dt
@@ -34,6 +35,8 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import config
+
+logger = logging.getLogger(__name__)
 
 
 def _sharpe_bg(v):
@@ -427,6 +430,7 @@ def generate_daily_report(
             n_years_total = n_days_total / 252 if n_days_total > 0 else 1
 
             sharpe_rows = ''
+            rf_missing_tenor = {}   # tenor → active days with NaN/missing FedFunds (rf = 0)
             for t in tenors:
                 sub = tdf[tdf['tenor'] == t]
 
@@ -441,8 +445,11 @@ def generate_daily_report(
                                 pnl = float(tenor_pnl.loc[date])
                                 if rates_ff_idx is not None and date in rates_ff_idx.index:
                                     ff = float(rates_ff_idx.loc[date])
+                                    if pd.isna(ff):
+                                        rf_missing_tenor[t] = rf_missing_tenor.get(t, 0) + 1
                                     ff = 0.0 if pd.isna(ff) else ff
                                 else:
+                                    rf_missing_tenor[t] = rf_missing_tenor.get(t, 0) + 1
                                     ff = 0.0
                                 rf_bps = (ff / 252) * config.YIELD_TO_BPS_SCALAR
                                 tenor_excess.loc[date] = pnl - rf_bps
@@ -472,6 +479,11 @@ def generate_daily_report(
                 <td>{_fmt(t_total, 1)}</td>
                 <td style="background:{_sharpe_bg(s10c)}">{_fmt(s10c)}</td>
             </tr>"""
+
+            if rf_missing_tenor:
+                logger.warning("Section 10c per-tenor rf (report): FedFunds NaN/missing on "
+                               "%d active tenor-day(s) %s — rf treated as 0 on those days",
+                               sum(rf_missing_tenor.values()), rf_missing_tenor)
 
             # TOTAL row using portfolio-level excess_returns_bps
             if exc_series is not None and len(exc_series) > 0:

@@ -10,3 +10,6 @@ backtest_output.txt
 reports/output/
 logs/
 *.pkl
+
+# Rates history cache (Sprint H3) — rebuilt locally, never committed
+data/cache/
