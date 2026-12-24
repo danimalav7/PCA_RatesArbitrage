@@ -15,7 +15,7 @@
 #   7. Generate and save HTML report
 #
 # Usage:
-#   python run_daily.py
+#   python run_daily.py [--refresh-history | --no-cache]
 # ============================================================================
 
 import datetime as dt
@@ -32,8 +32,12 @@ from data.auction import fetch_auction_calendar, get_auction_suppression_flag
 
 def main():
     import sys
-    from utils.pipeline import setup_logging, build_pipeline_inputs, send_alert
+    from utils.pipeline import (setup_logging, build_pipeline_inputs, send_alert,
+                                parse_cache_args)
     from data.fetch_rates import StaleDataError
+    from data.rates_cache import RatesUnavailableError
+
+    cache_mode = parse_cache_args('PCA Rates Arbitrage — EOD daily runner')
 
     # Initialise logging
     log_path = setup_logging(log_dir='logs', log_file='daily.log')
@@ -50,9 +54,10 @@ def main():
     try:
         # Steps 1-9: shared pipeline
         inputs = build_pipeline_inputs(
-            start_date=config.START_DATE,
+            start_date=config.RATES_START_DATE,
             end_date=None,
             mode=config.MODE,
+            cache_mode=cache_mode,
         )
     except StaleDataError as e:
         # Alert already sent and ERROR logged inside fill_recent_gaps().
@@ -60,6 +65,18 @@ def main():
         print("✗ ABORTED — stale rates data, no report generated.")
         print(f"  {e}")
         print("  Set config.STALE_DATA_ACTION = 'warn' to run anyway.")
+        print(f"  Log: {log_path}")
+        print(f"{'='*60}\n")
+        sys.exit(1)
+    except RatesUnavailableError as e:
+        send_alert(
+            subject="PIPELINE FAILURE — rates unavailable",
+            body=f"{e}\n\nCheck logs: {log_path}",
+            mode=config.MODE,
+        )
+        print(f"\n{'='*60}")
+        print("✗ ABORTED — rates unavailable, no report generated.")
+        print(f"  {e}")
         print(f"  Log: {log_path}")
         print(f"{'='*60}\n")
         sys.exit(1)

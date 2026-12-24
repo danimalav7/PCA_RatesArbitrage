@@ -61,9 +61,12 @@
 #   SHORT profits when residual INCREASES: pnl = +1 × residual_change
 # ============================================================================
 
+import logging
 import numpy as np
 import pandas as pd
 import config
+
+logger = logging.getLogger(__name__)
 from analytics.stationarity import get_stationarity_vote
 
 
@@ -574,6 +577,7 @@ def run_backtest(
     rates_indexed = rates_indexed.set_index('Date')['FedFunds']
 
     excess_returns_bps = pd.Series(0.0, index=backtest_dates)
+    rf_missing_days = 0   # active days where NaN/missing FedFunds → rf = 0
 
     for date in backtest_dates:
         total_pnl = daily_pnl.loc[date, 'TOTAL']
@@ -586,10 +590,17 @@ def run_backtest(
                 and not pd.isna(rates_indexed.loc[date])
                 else 0.0
             )
+            if not (date in rates_indexed.index
+                    and not pd.isna(rates_indexed.loc[date])):
+                rf_missing_days += 1
             rf_daily_bps = (fed_funds / 252) * config.YIELD_TO_BPS_SCALAR
             excess_returns_bps.loc[date] = total_pnl - rf_daily_bps
         else:
             excess_returns_bps.loc[date] = 0.0
+    if rf_missing_days:
+        logger.warning("Section 10c rf: FedFunds NaN/missing on %d active day(s) — "
+                       "rf treated as 0 on those days (excess returns overstated by "
+                       "the missing rf)", rf_missing_days)
 
     # ── VALIDATION CHECKS ─────────────────────────────────────────────────────
     validation_checks = {}
@@ -1155,6 +1166,7 @@ def run_strategy_diagnostics(
         else:
             rates_ff_idx = None
 
+        rf_missing_tenor = {}   # tenor → active days with NaN/missing FedFunds (rf = 0)
         for tenor in tenors_order:
             if tenor not in daily_pnl.columns:
                 continue
@@ -1169,8 +1181,11 @@ def run_strategy_diagnostics(
                     if (rates_ff_idx is not None
                             and date in rates_ff_idx.index):
                         ff = float(rates_ff_idx.loc[date])
+                        if pd.isna(ff):
+                            rf_missing_tenor[tenor] = rf_missing_tenor.get(tenor, 0) + 1
                         ff = 0.0 if pd.isna(ff) else ff
                     else:
+                        rf_missing_tenor[tenor] = rf_missing_tenor.get(tenor, 0) + 1
                         ff = 0.0
                     rf_bps = (ff / 252) * config.YIELD_TO_BPS_SCALAR
                     tenor_excess.loc[date] = pnl - rf_bps
@@ -1186,6 +1201,10 @@ def run_strategy_diagnostics(
             )
             print(f"  {tenor:<8}  {t_ann:>10.2f}  {t_sharpe:>8.3f}  "
                   f"{t_active:>10}  {t_total:>12.2f}")
+        if rf_missing_tenor:
+            logger.warning("Section 10c per-tenor rf: FedFunds NaN/missing on %d active "
+                           "tenor-day(s) %s — rf treated as 0 on those days",
+                           sum(rf_missing_tenor.values()), rf_missing_tenor)
 
         print(f"  {SEP2}")
         print(f"  {'TOTAL':<8}  {annualized_excess:>10.2f}  "

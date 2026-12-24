@@ -5,9 +5,9 @@
 # run_daily.py and run_backtest.py to avoid code duplication.
 #
 # Steps:
-#   1. Fetch EOD rates from FRED, then gap-fill the latest dates from
-#      Treasury.gov (FRED values always take precedence — see
-#      data/fetch_rates.fill_recent_gaps)
+#   1. Fetch EOD rates: FRED, then Treasury.gov gap-fill (FRED values always
+#      take precedence — data/fetch_rates.fill_recent_gaps), served from the
+#      incremental rates cache (data/rates_cache.get_rates)
 #   2. Compute rolling PCA residuals + cumulative variance Series
 #   3. Compute rolling ADF stationarity windows (120/180/252d)
 #   4. Compute rolling KPSS (252d and 180d)
@@ -24,7 +24,8 @@ import pandas as pd
 import logging
 import config
 
-from data.fetch_rates import FetchRates, fill_recent_gaps, StaleDataError
+from data.fetch_rates import StaleDataError
+from data.rates_cache import get_rates, RatesUnavailableError
 from analytics.pca import compute_pca_residuals
 from analytics.stationarity import (
     compute_rolling_adf,
@@ -150,11 +151,30 @@ def send_alert(subject: str, body: str, mode: str = config.MODE):
         logger.error("Alert send failed: %s", str(e))
 
 
+def parse_cache_args(description: str, argv=None) -> str:
+    """
+    CLI for the rates history cache (Sprint H3), shared by run_daily.py,
+    run_backtest.py and run_sensitivity.py. Returns cache_mode for
+    build_pipeline_inputs(): 'use' (default) | 'refresh' | 'off'.
+    """
+    import argparse
+    ap = argparse.ArgumentParser(description=description)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument('--refresh-history', action='store_true',
+                   help='rebuild the rates history from config.RATES_START_DATE '
+                        '(full FRED pull) and rewrite the cache')
+    g.add_argument('--no-cache', action='store_true',
+                   help='ignore the rates cache entirely (full FRED pull) and never write it')
+    args = ap.parse_args(argv)
+    return 'refresh' if args.refresh_history else ('off' if args.no_cache else 'use')
+
+
 def build_pipeline_inputs(
     start_date: str = config.START_DATE,
     end_date: str = None,
     mode: str = config.MODE,
     stale_data_action: str = None,
+    cache_mode: str = 'use',
 ) -> dict:
     """
     Run the shared data pipeline and return all computed inputs.
@@ -175,6 +195,10 @@ def build_pipeline_inputs(
         What to do if rates are still stale after the Treasury gap-fill.
         Default: config.STALE_DATA_ACTION ('abort'). run_backtest.py and
         run_sensitivity.py pass 'warn'.
+    cache_mode : {'use', 'refresh', 'off'}
+        Rates history cache (data/rates_cache.py, Sprint H3). 'use' (default):
+        incremental fetch on top of data/cache/; 'refresh': full rebuild
+        (--refresh-history); 'off': ignore the cache, never write it (--no-cache).
 
     Returns
     -------
@@ -205,36 +229,33 @@ def build_pipeline_inputs(
     logger.info("Pipeline starting — mode=%s start=%s", mode, start_date)
 
     try:
-        # Step 1: Fetch rates
+        # Step 1: Fetch rates — FRED → Treasury → limited ffill (H2), served
+        # from the incremental rates cache (H3): only new / unresolved dates are
+        # fetched; FRED cells are never overwritten.
         logger.info("Step 1: Fetching EOD rates...")
         print("Step 1: Fetching EOD rates...")
-        rates_data = FetchRates(
+        rates_data = get_rates(
             start_date=start_date,
             end_date=end_date,
             mode=mode,
+            stale_data_action=stale_data_action,
+            alert_fn=lambda subject, body: send_alert(subject, body, mode=mode),
+            cache_mode=cache_mode,
         )
-        print(f"  Fetched {len(rates_data)} trading days "
+        print(f"  Rates: {len(rates_data)} trading days "
               f"({rates_data['Date'].iloc[0]} → "
               f"{rates_data['Date'].iloc[-1]})")
         logger.info("Step 1 complete: %d trading days", len(rates_data))
 
-        # Step 1b: Gap-fill recent dates from Treasury.gov.
-        # FRED overrides Treasury: values filled here exist only for this run;
-        # FRED is re-fetched in full every run, so its values replace these
-        # as soon as FRED publishes them. Non-NaN FRED values are never touched.
-        rates_data = fill_recent_gaps(
-            rates_data,
-            end_date=end_date,
-            stale_data_action=stale_data_action,
-            alert_fn=lambda subject, body: send_alert(subject, body, mode=mode),
-        )
         treasury_dates = rates_data.attrs.get('source_treasury_dates', [])
         if treasury_dates:
-            print(f"  Treasury gap-fill: "
-                  f"{', '.join(str(d.date()) for d in treasury_dates)} "
+            # cache accumulates Treasury-sourced dates over time — show the latest
+            shown = ', '.join(str(d.date()) for d in treasury_dates[-5:])
+            more = f" (+{len(treasury_dates) - 5} earlier)" if len(treasury_dates) > 5 else ""
+            print(f"  Treasury-sourced dates: {shown}{more} "
                   f"→ last date {rates_data['Date'].iloc[-1]}")
         else:
-            print("  Treasury gap-fill: no gaps filled")
+            print("  Treasury-sourced dates: none")
 
         # Step 2: PCA residuals + cumulative variance
         logger.info("Step 2: Computing rolling PCA residuals...")
@@ -329,6 +350,8 @@ def build_pipeline_inputs(
 
     except StaleDataError:
         raise   # already logged + alerted in fill_recent_gaps; caller exits cleanly
+    except RatesUnavailableError:
+        raise   # clear message already; not wrapped
     except Exception as e:
         logger.error("Pipeline failed at step: %s", str(e), exc_info=True)
         raise RuntimeError(f"Pipeline failed: {e}") from e
