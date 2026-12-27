@@ -36,9 +36,14 @@ RATES_REPAIR_LOOKBACK_BDAYS = 90    # 'ffill'/NaN cells (FedFunds + tenors) date
 RATES_YIELD_BOUNDS  = (0.0, 0.20)   # decimal; cached values outside → cache invalid
 
 # ── FRED request hardening (Sprint H3) ────────────────────────────────────────
-FRED_USER_AGENT     = 'PCA_RatesArbitrage/1.0 (personal research)'  # fixed string;
-                                 # nothing from the environment is added to headers
-FRED_TIMEOUT_S      = 30         # per-request timeout (seconds)
+# No custom User-Agent (Sprint H4): requests' default is sent. FRED's edge
+# drops connections whose User-Agent contains the project name. Nothing from
+# the environment is added to request headers (Session.trust_env = False).
+FRED_TIMEOUT_S      = 30         # connect / per-read timeout (seconds): fires only
+                                 # when no data arrives for this long
+FRED_REQUEST_DEADLINE_S = 60     # total wall-clock limit per request (seconds),
+                                 # also caps a slow trickle; on expiry the attempt
+                                 # counts as failed (normal retry + backoff)
 FRED_MAX_ATTEMPTS   = 4          # attempts per series (1 + 3 retries)
 FRED_RETRY_WAITS_S  = (2, 5, 10) # wait before retry 1, 2, 3 (seconds)
 FRED_RETRY_STATUS   = (403, 429) # retried HTTP statuses (plus all 5xx)
@@ -74,7 +79,9 @@ TREASURY_TENOR_MAP = {
     '10 Yr': '10Yr',
     '30 Yr': '30Yr',
 }
-TREASURY_TIMEOUT_S        = 15       # per-request timeout (seconds)
+TREASURY_TIMEOUT_S        = 15       # connect / per-read timeout (seconds)
+TREASURY_REQUEST_DEADLINE_S = 60     # total wall-clock limit per CSV download
+                                     # (seconds); expiry = one failed attempt
 TREASURY_MAX_ATTEMPTS     = 3        # attempts per CSV download, exponential backoff
 TREASURY_PUBLISH_HOUR_ET  = 16       # before 16:00 ET, today's curve is not expected yet
 OVERLAP_CHECK_DAYS        = 3        # last N dates present in both sources are compared
@@ -213,7 +220,9 @@ ROLLING_ADF_WINDOWS      = [120, 180, 252]    # windows computed for level resid
 ADF_ENTRY_WINDOW         = 252                # entry gate window (changed from 60d)
                                               # 252d → 10/10 tenors TRADEABLE
                                               # 60d was too short (all AVOID for level residuals)
-EXIT_ADF_WINDOWS         = [180, 252]         # exit vote windows (changed from [60])
+EXIT_ADF_WINDOWS         = [180, 252]         # windows used by the backtest's non-stationary
+                                              # exit; the dashboard uses the same (Exit Vote
+                                              # column, Escalation). Changed from [60].
                                               # Both must flag non-stationary to trigger exit
                                               # 180d catches breaks 8-24 days before 252d alone
                                               # vote_count == 0 means both [180d, 252d] flag
@@ -326,6 +335,8 @@ REPORT_OUTPUT_DIR = 'reports/output'
 def config_validate():
     errors = []
 
+    if not EXIT_ADF_WINDOWS:
+        errors.append("EXIT_ADF_WINDOWS must be non-empty.")
     if not set(EXIT_ADF_WINDOWS).issubset(set(ROLLING_ADF_WINDOWS)):
         errors.append(
             f"EXIT_ADF_WINDOWS {EXIT_ADF_WINDOWS} must be a subset of "
@@ -447,6 +458,10 @@ def config_validate():
                       f"{FRED_MAX_ATTEMPTS - 1} waits, got {len(FRED_RETRY_WAITS_S)}.")
     if any(not isinstance(w, (int, float)) or w < 0 for w in FRED_RETRY_WAITS_S):
         errors.append(f"FRED_RETRY_WAITS_S ({FRED_RETRY_WAITS_S}) must be >= 0 seconds.")
+    for name, val in [('FRED_REQUEST_DEADLINE_S', FRED_REQUEST_DEADLINE_S),
+                      ('TREASURY_REQUEST_DEADLINE_S', TREASURY_REQUEST_DEADLINE_S)]:
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= 0:
+            errors.append(f"{name} ({val!r}) must be a number of seconds > 0.")
     for name, val in [('FRED_TIMEOUT_S', FRED_TIMEOUT_S),
                       ('FRED_SERIES_GAP_S', FRED_SERIES_GAP_S)]:
         if not isinstance(val, (int, float)) or val < 0:

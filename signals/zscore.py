@@ -10,8 +10,9 @@
 # Every function takes residuals_df, z_score_df, rolling_adfs, etc. as
 # parameters so this module runs correctly in both notebook and production.
 #
-# Entry threshold : config.Z_ENTRY_THRESHOLD (3.0)
-# Exit threshold  : config.Z_EXIT_THRESHOLD  (1.0) — used by backtest only
+# Entry threshold : per-tenor via config.Z_ENTRY_THRESHOLD_MAP, falling back
+#                   to config.Z_ENTRY_THRESHOLD for tenors not in the map
+# Exit threshold  : config.Z_EXIT_THRESHOLD — used by backtest only
 # ============================================================================
 
 import numpy as np
@@ -67,9 +68,33 @@ def compute_zscore(
     print(f"Date range: {z_score_df.index[0].date()} → "
           f"{z_score_df.index[-1].date()}")
     print(f"Window: {window} days | Entry threshold: "
-          f"±{config.Z_ENTRY_THRESHOLD}")
+          f"per-tenor map (fallback {config.Z_ENTRY_THRESHOLD})")
 
     return z_score_df.astype(float)
+
+
+def escalation_label(exit_vote, vote, n_exit, n_all) -> str:
+    """
+    Display escalation state (signal card / dashboard).
+
+    exit_vote : get_stationarity_vote(windows=config.EXIT_ADF_WINDOWS)
+                — the backtest's non-stationary exit fires at exit_vote == 0
+    vote      : get_stationarity_vote() over all n_all windows
+      exit_vote or vote is None             → UNKNOWN
+      exit_vote == 0                        → EXIT TRIGGER
+      0 < exit_vote < n_exit                → WARNING
+      exit_vote == n_exit and vote < n_all  → MONITOR (only display-only windows flag)
+      vote == n_all                         → CLEAR
+    """
+    if exit_vote is None or vote is None:
+        return 'UNKNOWN'
+    if exit_vote == 0:
+        return 'EXIT TRIGGER'
+    if exit_vote < n_exit:
+        return 'WARNING'
+    if vote < n_all:
+        return 'MONITOR'
+    return 'CLEAR'
 
 
 def generate_signal_card(
@@ -229,23 +254,23 @@ def generate_signal_card(
         tenor_stationarity = 'AMBIGUOUS'
     card['tenor_stationarity_status'] = tenor_stationarity
 
-    # Multi-window vote for escalation display
+    # Stationarity votes — display only (no gate reads these card fields).
+    #   vote_count : all windows in rolling_adfs (Vote x/n_all column)
+    #   exit_vote  : config.EXIT_ADF_WINDOWS — the SAME call the backtest's
+    #                non-stationary exit makes (exit fires at exit_vote == 0)
     vote_count = get_stationarity_vote(date, tenor, rolling_adfs)
+    exit_vote  = get_stationarity_vote(date, tenor, rolling_adfs,
+                                       windows=config.EXIT_ADF_WINDOWS)
+    n_all  = len(rolling_adfs)
+    n_exit = len(config.EXIT_ADF_WINDOWS)
     card['stationarity_vote_count'] = (
         vote_count if vote_count is not None else np.nan
     )
-
-    if vote_count is None or vote_count == 4:
-        escalation = 'CLEAR'
-    elif vote_count == 3:
-        escalation = 'MONITOR'
-    elif vote_count == 2:
-        escalation = 'WARNING'
-    elif vote_count == 1:
-        escalation = 'DETERIORATING'
-    else:  # vote_count == 0
-        escalation = 'EXIT TRIGGER'
-    card['stationarity_escalation'] = escalation
+    card['exit_vote_count'] = exit_vote if exit_vote is not None else np.nan
+    card['n_vote_windows']  = n_all
+    card['n_exit_windows']  = n_exit
+    card['stationarity_escalation'] = escalation_label(exit_vote, vote_count,
+                                                       n_exit, n_all)
 
     # ── 3. Segment context ────────────────────────────────────────────────────
     segment_name = config.SEGMENT_MAP.get(tenor, 'unknown')
@@ -332,14 +357,14 @@ def generate_signal_card(
             card['trade_eligibility'] = (
                 f"BLOCKED ({', '.join(blocked_reasons)})"
             )
-        elif vote_count is not None and vote_count == 0:
+        elif exit_vote is not None and exit_vote == 0:
             card['trade_eligibility'] = (
-                'BLOCKED — Non-Stationary Regime (4/4 windows flagging)'
+                f'BLOCKED — Non-Stationary Regime (exit vote 0/{n_exit})'
             )
-        elif vote_count is not None and vote_count == 2:
+        elif exit_vote is not None and exit_vote < n_exit:
             card['trade_eligibility'] = (
                 'WARNING — Regime Deterioration Developing '
-                '(2/4 windows non-stationary)'
+                f'(exit vote {exit_vote}/{n_exit})'
             )
         else:
             card['trade_eligibility'] = 'ELIGIBLE'

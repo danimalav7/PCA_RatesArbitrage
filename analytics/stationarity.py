@@ -20,8 +20,10 @@
 #   Exit gate   : get_stationarity_vote(windows=[180,252]) == 0
 #                 Both 180d AND 252d must flag non-stationary to trigger exit
 #                 180d catches regime breaks 8-24 days before 252d alone
-#   Escalation  : vote count drives CLEAR / MONITOR / WARNING / DETERIORATING /
-#                 EXIT TRIGGER display states
+#   Escalation  : display states from the exit vote (EXIT_ADF_WINDOWS, same call
+#                 as the backtest exit) plus the all-window vote:
+#                 UNKNOWN / EXIT TRIGGER / WARNING / MONITOR / CLEAR
+#                 (see signals/zscore.py generate_signal_card)
 #
 # Why longer windows for level residuals vs change residuals:
 #   Change residuals: MR horizon 1-5 days  → 60d window = 12-60 cycles (reliable)
@@ -225,8 +227,11 @@ def get_stationarity_vote(
     Returns
     -------
     int or None
-        Raw count of windows voting stationary (0–4).
-        None if fewer than 3 windows have data for this date — conservative default.
+        Raw count of the requested windows voting stationary (0 to n, where
+        n = number of requested windows present in rolling_adfs).
+        None if fewer than max(1, n − 1) of those windows have data for this
+        date — conservative default. (For the 2 exit windows, 1 window with
+        data is enough; for all 3 windows, 2 are needed.)
     """
     votes_stationary = 0
     available_windows = 0
@@ -249,7 +254,7 @@ def get_stationarity_vote(
     if available_windows < min_windows:
         return None  # insufficient data — conservative default
 
-    return votes_stationary  # raw count (0-4)
+    return votes_stationary  # raw count (0-n)
 
 
 def compute_voting_stationary_df(
