@@ -58,6 +58,9 @@ def _value_cols():
     return RATE_COLS + list(config.TENORS)
 
 
+_fred_alert_sent = False   # one 'FRED unavailable' alert per run (process)
+
+
 class RatesUnavailableError(RuntimeError):
     """FRED could not be fetched and no valid cache exists to fall back on."""
 
@@ -315,12 +318,18 @@ def _incremental(cache, end_date, stale_data_action, alert_fn, now):
                     "%s → %s (%s): %d dates", C['Date'].iloc[0].date(), last.date(), len(C),
                     fetch_start.date(), (end_date or 'today'), why, len(F))
     except FredFetchError as e:
-        logger.warning("Rates cache: FRED unavailable (%s) — continuing with the cache "
-                       "(last date %s) + Treasury gap-fill", e, last.date())
-        alert_fn(subject="DATA WARNING — FRED unavailable, using cache + Treasury",
-                 body=f"{e}\n\nFRED skipped this run. Continuing with the cached rates "
-                      f"history (last date {last.date()}) and the Treasury.gov gap-fill "
-                      f"for later dates (H2 rules).")
+        # The WARNING was logged once when the circuit breaker tripped
+        # (data/fetch_rates.py); one alert per run.
+        global _fred_alert_sent
+        logger.info("Rates cache: FRED unavailable (%s) — continuing with the cache "
+                    "(last date %s) + Treasury gap-fill", e, last.date())
+        if not _fred_alert_sent:
+            _fred_alert_sent = True
+            alert_fn(subject="DATA WARNING — FRED unavailable, using cache + Treasury",
+                     body=f"{e}\n\nFRED skipped this run (circuit breaker: no further "
+                          f"FRED requests). Continuing with the cached rates history "
+                          f"(last date {last.date()}) and the Treasury.gov gap-fill for "
+                          f"later dates (H2 rules).")
         F = pd.DataFrame(columns=_columns())
         raw = {}
 

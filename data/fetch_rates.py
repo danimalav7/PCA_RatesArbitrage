@@ -12,6 +12,7 @@
 # ============================================================================
 
 import datetime as dt
+import http.client
 import io
 import logging
 import time
@@ -19,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import requests
+import urllib3
 import pandas as pd
 
 import config
@@ -50,10 +52,35 @@ class FredFetchError(RuntimeError):
 
 
 # ── FRED request hardening (Sprint H3) ───────────────────────────────────────
-# What is requested is unchanged (same series); only how: one Session with a
-# descriptive User-Agent, retries on 403/429/5xx/connection errors, pacing
-# between series, optional official API when FRED_API_KEY is set.
+# What is requested is unchanged (same series); only how: one Session (default
+# requests User-Agent since Sprint H4), retries on 403/429/5xx/connection
+# errors, pacing between series, optional official API when FRED_API_KEY is set.
+#
+# Circuit breaker (Sprint H4): once one series fails after all retries, FRED is
+# skipped for the rest of the run (process): every later FRED request raises
+# FredFetchError at once, with no network call. One WARNING is logged when it
+# trips; callers fall back to cache + Treasury (or raise RatesUnavailableError
+# with no cache). reset_fred_circuit() re-arms it (tests).
 _fred_session = None
+_fred_circuit_error = None        # FredFetchError message once tripped, else None
+
+
+def reset_fred_circuit() -> None:
+    global _fred_circuit_error
+    _fred_circuit_error = None
+
+
+def fred_circuit_open() -> bool:
+    return _fred_circuit_error is not None
+
+
+def _trip_fred_circuit(msg: str) -> FredFetchError:
+    """Open the circuit breaker (one WARNING) and return the error to raise."""
+    global _fred_circuit_error
+    _fred_circuit_error = msg
+    logger.warning("%s — circuit breaker open: skipping all remaining FRED series "
+                   "for this run", msg)
+    return FredFetchError(msg)
 
 
 def _get_fred_session() -> requests.Session:
@@ -62,10 +89,62 @@ def _get_fred_session() -> requests.Session:
         _fred_session = requests.Session()
         # No environment-derived request state: trust_env=False stops requests
         # from reading ~/.netrc (Authorization header) and *_PROXY / CA-bundle
-        # env vars. Only the fixed User-Agent is added to the default headers.
+        # env vars. Default headers are left as requests sets them (default
+        # User-Agent); nothing is added.
         _fred_session.trust_env = False
-        _fred_session.headers.update({'User-Agent': config.FRED_USER_AGENT})
     return _fred_session
+
+
+class RequestDeadlineError(requests.Timeout):
+    """A request exceeded its total wall-clock deadline (e.g. a slow trickle).
+    Subclass of requests.Timeout, so callers treat it as a failed attempt."""
+
+
+def _get_bounded(get, url, params, timeout, deadline_s, label):
+    """
+    GET with a total wall-clock deadline that also caps a slow trickle.
+
+    `timeout` (connect / per-read) only fires when NO data arrives for that
+    long, so a server sending a few bytes at a time could keep a request open
+    indefinitely. Here the body is streamed with read1() (returns after a
+    single socket read, i.e. as soon as any data arrives) and the deadline is
+    checked between reads; worst case ≈ deadline_s + timeout. Raises
+    RequestDeadlineError (a requests.Timeout) on expiry; read errors are
+    re-raised as requests.ConnectionError / requests.Timeout. Non-200 bodies
+    are not read. Accept-Encoding: identity keeps read1() byte-exact.
+    """
+    t0 = time.monotonic()
+    resp = get(url, params=params, timeout=timeout, stream=True,
+               headers={'Accept-Encoding': 'identity'})
+    raw = getattr(resp, 'raw', None)
+    if resp.status_code != 200 or raw is None or not hasattr(raw, 'read1'):
+        if raw is not None and hasattr(raw, 'read1'):
+            resp._content = b''
+            resp.close()
+        return resp
+    chunks, n = [], 0
+    try:
+        while True:
+            elapsed = time.monotonic() - t0
+            if elapsed > deadline_s:
+                raise RequestDeadlineError(
+                    f"{label}: exceeded total deadline {deadline_s}s "
+                    f"({n} bytes in {elapsed:.0f}s)")
+            try:
+                chunk = raw.read1(65536)
+            except urllib3.exceptions.ReadTimeoutError as e:
+                raise requests.Timeout(f"read timeout: {e}") from None
+            except (urllib3.exceptions.HTTPError, http.client.HTTPException, OSError) as e:
+                raise requests.ConnectionError(f"{type(e).__name__}: {e}") from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            n += len(chunk)
+    finally:
+        resp.close()
+    resp._content = b''.join(chunks)
+    resp._content_consumed = True
+    return resp
 
 
 def _redact(text: str, key) -> str:
@@ -75,14 +154,20 @@ def _redact(text: str, key) -> str:
 def _fred_get(url: str, params: dict, series_id: str, api_key=None) -> requests.Response:
     """GET with retries. Retries HTTP 403/429/5xx and connection/timeout errors
     up to config.FRED_MAX_ATTEMPTS attempts, waiting config.FRED_RETRY_WAITS_S.
-    Raises FredFetchError (key-free message, no chained exception)."""
+    Raises FredFetchError (key-free message, no chained exception); a final
+    failure trips the circuit breaker, and while it is open this raises at
+    once without a request."""
+    if _fred_circuit_error is not None:
+        raise FredFetchError(f"FRED {series_id}: skipped — circuit breaker open "
+                             f"({_fred_circuit_error})")
     session = _get_fred_session()
     attempts = config.FRED_MAX_ATTEMPTS
     last = ''
     for attempt in range(1, attempts + 1):
         retryable = False
         try:
-            resp = session.get(url, params=params, timeout=config.FRED_TIMEOUT_S)
+            resp = _get_bounded(session.get, url, params, config.FRED_TIMEOUT_S,
+                                config.FRED_REQUEST_DEADLINE_S, f"FRED {series_id}")
             status = resp.status_code
             if status == 200:
                 return resp
@@ -96,10 +181,10 @@ def _fred_get(url: str, params: dict, series_id: str, api_key=None) -> requests.
         if not retryable or attempt == attempts:
             break
         wait = config.FRED_RETRY_WAITS_S[attempt - 1]
-        logger.warning("FRED %s: attempt %d/%d failed (%s) — retrying in %ss",
-                       series_id, attempt, attempts, last, wait)
+        logger.info("FRED %s: attempt %d/%d failed (%s) — retrying in %ss",
+                    series_id, attempt, attempts, last, wait)
         time.sleep(wait)
-    raise FredFetchError(
+    raise _trip_fred_circuit(
         f"FRED {series_id}: failed after {attempt} attempt(s) — last error: {last}")
 
 
@@ -117,8 +202,8 @@ def _fetch_fred_series(series_id: str, start_date: str, end_date: str) -> pd.Ser
         try:
             obs = resp.json()['observations']
         except (ValueError, KeyError, TypeError):
-            raise FredFetchError(f"FRED {series_id}: API response is not valid "
-                                 f"observations JSON") from None
+            raise _trip_fred_circuit(f"FRED {series_id}: API response is not valid "
+                                     f"observations JSON") from None
         df = pd.DataFrame(obs, columns=['date', 'value']).rename(columns={'date': 'Date'})
     else:
         params = {'cosd': pd.Timestamp(start_date).strftime('%Y-%m-%d')} if start_date else None
@@ -129,8 +214,8 @@ def _fetch_fred_series(series_id: str, start_date: str, end_date: str) -> pd.Ser
             df = pd.DataFrame()
         if df.shape[1] != 2 or not str(df.columns[0]).lower().endswith('date'):
             # e.g. a CDN block page served with HTTP 200
-            raise FredFetchError(f"FRED {series_id}: response is not a FRED CSV "
-                                 f"(content-type {resp.headers.get('content-type')})")
+            raise _trip_fred_circuit(f"FRED {series_id}: response is not a FRED CSV "
+                                     f"(content-type {resp.headers.get('content-type')})")
         df.columns = ['Date', 'value']
     df['Date']  = pd.to_datetime(df['Date'])
     df['value'] = pd.to_numeric(df['value'], errors='coerce') / 100.0  # pct → decimal
@@ -375,7 +460,8 @@ def _download_treasury_year(year: int):
     n = config.TREASURY_MAX_ATTEMPTS
     for attempt in range(1, n + 1):
         try:
-            resp = requests.get(url, timeout=config.TREASURY_TIMEOUT_S)
+            resp = _get_bounded(requests.get, url, None, config.TREASURY_TIMEOUT_S,
+                                config.TREASURY_REQUEST_DEADLINE_S, f"Treasury CSV {year}")
             resp.raise_for_status()
             raw = pd.read_csv(io.StringIO(resp.text))
             # Guard against HTML error pages served with HTTP 200
@@ -608,9 +694,11 @@ def _fill_rates(df: pd.DataFrame, window_start: pd.Timestamp, hol) -> dict:
     """
     limit = config.MAX_RATE_FFILL_BDAYS
     filled = {}
+    left_nan = {}                       # col -> [dates left NaN ('missing')]
     win_labels = df.index[df['Date'] >= window_start]
     for col in ('FedFunds', 'SOFR'):
         filled[col] = []
+        left_nan[col] = []
         if df[col].isna().all():
             logger.info("Rates fill: %s has no published values (placeholder "
                         "column) — not filled", col)
@@ -624,20 +712,37 @@ def _fill_rates(df: pd.DataFrame, window_start: pd.Timestamp, hol) -> dict:
                 last_val, last_date = v, d
                 continue
             if last_date is None:
-                logger.warning("Rates fill: %s %s NaN and no earlier published "
-                               "value — left NaN", d.date(), col)
+                left_nan[col].append(d)
+                logger.debug("Rates fill: %s %s NaN and no earlier published "
+                             "value — left NaN", d.date(), col)
                 continue
             gap = int(np.busday_count(last_date.date(), d.date(), holidays=hol))
             if gap <= limit:
                 df.at[lab, col] = last_val
                 filled[col].append(d.strftime('%Y-%m-%d'))
-                logger.info("Rates fill: %s %s forward-filled from %s (%d business "
-                            "day(s) beyond last published, limit %d) = %.4f",
-                            d.date(), col, last_date.date(), gap, limit, last_val)
+                logger.debug("Rates fill: %s %s forward-filled from %s (%d business "
+                             "day(s) beyond last published, limit %d) = %.4f",
+                             d.date(), col, last_date.date(), gap, limit, last_val)
             else:
-                logger.warning("Rates fill: %s %s NaN — %d business days beyond last "
-                               "published %s exceeds MAX_RATE_FFILL_BDAYS=%d; left NaN",
-                               d.date(), col, gap, last_date.date(), limit)
+                left_nan[col].append(d)
+                logger.debug("Rates fill: %s %s NaN — %d business days beyond last "
+                             "published %s exceeds MAX_RATE_FFILL_BDAYS=%d; left NaN",
+                             d.date(), col, gap, last_date.date(), limit)
+
+    # One summary line per run (per-date detail at DEBUG): WARNING if any date
+    # was left NaN ('missing'), else INFO.
+    parts = []
+    for col in filled:
+        nf, nm = len(filled[col]), len(left_nan[col])
+        if nf + nm == 0:
+            continue
+        ds = sorted([pd.Timestamp(x) for x in filled[col]] + left_nan[col])
+        parts.append(f"{col}: {nf + nm} date(s) {ds[0].date()} → {ds[-1].date()} — "
+                     f"{nf} forward-filled (≤ {limit} bdays), {nm} left NaN ('missing')")
+    if parts:
+        any_missing = any(left_nan.values())
+        (logger.warning if any_missing else logger.info)(
+            "Rates fill (MAX_RATE_FFILL_BDAYS=%d): %s", limit, '; '.join(parts))
     return filled
 
 

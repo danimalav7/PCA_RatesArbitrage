@@ -258,14 +258,18 @@ def generate_daily_report(
             return '#fff3cd'
         return '#f8d7da'
 
+    vote_windows_str = ' / '.join(f"{w}d" for w in config.ROLLING_ADF_WINDOWS)
+    exit_windows_str = ' / '.join(f"{w}d" for w in config.EXIT_ADF_WINDOWS)
     table_rows = ''
     for _, row in signal_scan.iterrows():
         bg = _row_color(row)
-        vote_raw = row.get('stationarity_vote_count')
-        vote = (
-            f"{int(vote_raw)}/3"
-            if vote_raw is not None and not pd.isna(vote_raw) else 'N/A'
-        )
+        def _frac(raw, n):
+            return (f"{int(raw)}/{int(n)}"
+                    if raw is not None and not pd.isna(raw) else 'N/A')
+        n_all = row.get('n_vote_windows', len(config.ROLLING_ADF_WINDOWS))
+        n_exit = row.get('n_exit_windows', len(config.EXIT_ADF_WINDOWS))
+        vote = _frac(row.get('stationarity_vote_count'), n_all)
+        exit_vote = _frac(row.get('exit_vote_count'), n_exit)
         cumvar_val = row.get('cumulative_variance', np.nan)
         try:
             cumvar_str = (
@@ -304,6 +308,7 @@ def generate_daily_report(
                 <td>{adf_str}</td>
                 <td>{cumvar_str}</td>
                 <td>{vote}</td>
+                <td>{exit_vote}</td>
                 <td>{row.get('stationarity_escalation', '')}</td>
                 <td>{auction_str}</td>
                 <td style="font-size:0.85em">{row.get('trade_eligibility', '')}</td>
@@ -717,6 +722,7 @@ def generate_daily_report(
                 <th>ADF p (252d)</th>
                 <th>Cumvar</th>
                 <th>Vote</th>
+                <th>Exit Vote</th>
                 <th>Escalation</th>
                 <th>Auction</th>
                 <th>Eligibility</th>
@@ -734,9 +740,15 @@ def generate_daily_report(
       signal. Below 80% = signals suppressed (LOW-CUMVAR gate).
       &nbsp;&nbsp;
       <strong>Vote</strong> — number of rolling ADF windows
-      (120d / 180d / 252d) confirming residual stationarity.
-      3/3 = all windows stationary (strong regime).
-      0/3 = all windows non-stationary (exit trigger).
+      ({vote_windows_str}) confirming residual stationarity
+      (p &lt; {config.ADF_THRESHOLD}).
+      <strong>Exit Vote</strong> — the same count over only the windows the
+      backtest exits on ({exit_windows_str}); the backtest closes a position
+      at Exit Vote 0/{len(config.EXIT_ADF_WINDOWS)}.
+      <strong>Escalation</strong> — EXIT TRIGGER = Exit Vote 0;
+      WARNING = Exit Vote partial; MONITOR = Exit Vote full but a
+      display-only window flags; CLEAR = all windows stationary;
+      UNKNOWN = insufficient data.
       &nbsp;&nbsp;
       <strong>Z Thresh</strong> — per-tenor entry threshold
       from config.Z_ENTRY_THRESHOLD_MAP. Signal must exceed

@@ -827,7 +827,7 @@ def run_strategy_diagnostics(
     print(f"  SECTION 1 — TOTAL TRADES SUMMARY")
     print(f"{SEP}")
     print(f"  {'Total trades':<40} {len(trade_log_df):>10}")
-    print(f"  {'Z-score threshold':<40} ±{z_entry_threshold:>9.1f}")
+    print(f"  {'Z-score threshold:':<40} per-tenor map (fallback {config.Z_ENTRY_THRESHOLD:.1f})")
     print(f"\n  {'Tenor':<8}  {'Total':>6}  {'LONG':>6}  {'SHORT':>6}  "
           f"{'% of Total':>10}")
     print(f"  {SEP2}")
