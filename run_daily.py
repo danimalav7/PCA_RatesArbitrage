@@ -60,7 +60,7 @@ def main():
             cache_mode=cache_mode,
         )
     except StaleDataError as e:
-        # Alert already sent and ERROR logged inside fill_recent_gaps().
+        # Alert already sent and ERROR logged inside apply_window_rules().
         print(f"\n{'='*60}")
         print("✗ ABORTED — stale rates data, no report generated.")
         print(f"  {e}")
