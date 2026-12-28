@@ -16,17 +16,18 @@ END_DATE    = None            # None = today
 # ── Incremental rates cache (Sprint H3) ───────────────────────────────────────
 # The finished rates history (after the H2 merge) is persisted in
 # RATES_CACHE_DIR as rates_history.parquet + rates_history_source.parquet
-# (per-cell provenance 'fred' | 'treasury' | 'ffill' | 'missing'). Warm runs
-# fetch FRED from the earliest of: the earliest 'ffill' or NaN ('missing') cell
-# in the last RATES_REPAIR_LOOKBACK_BDAYS business days, and RATES_OVERLAP_BDAYS
-# business days before the last cached date.
+# (per-cell provenance 'treasury' | 'nyfed' | 'fred' | 'ffill' | 'missing').
+# Warm runs fetch Treasury / NY Fed (and FRED as fallback + cross-check) from
+# the earliest of: the earliest 'ffill' or NaN ('missing') cell in the last
+# RATES_REPAIR_LOOKBACK_BDAYS business days, and RATES_OVERLAP_BDAYS business
+# days before the last cached date.
 # CLI: --refresh-history (full rebuild), --no-cache.
 import os as _os
 RATES_CACHE_DIR     = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
                                     'data', 'cache')
-RATES_OVERLAP_BDAYS = 3      # business days of cached history re-fetched from FRED
-                             # on a warm run (validates 'treasury' cells, picks
-                             # up late FRED publications)
+RATES_OVERLAP_BDAYS = 3      # business days of cached history re-fetched on a
+                             # warm run (cross-checks Treasury vs FRED, picks up
+                             # late publications)
 RATES_REPAIR_LOOKBACK_BDAYS = 90    # 'ffill'/NaN cells (FedFunds + tenors) dated
                                     # within this many business days of the last
                                     # cached date are re-fetched from FRED each
@@ -51,14 +52,23 @@ FRED_SERIES_GAP_S   = 0.5        # pause between series requests (seconds)
 # Optional: env var FRED_API_KEY → official API (api.stlouisfed.org, JSON);
 # otherwise fredgraph.csv with cosd=. The key is never printed or logged.
 
+# ── NY Fed EFFR — primary FedFunds source (Sprint H5) ────────────────────────
+# Markets Data API, no key. EFFR for day T is published ~9:00 ET on T+1 (same
+# value as FRED DFF on trading days; percent → decimal). FRED DFF is the
+# fallback. Same retry / deadline / circuit-breaker rules as FRED.
+NYFED_EFFR_URL      = 'https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json'
+NYFED_TIMEOUT_S     = 30         # connect / per-read timeout (seconds)
+NYFED_REQUEST_DEADLINE_S = 60    # total wall-clock limit per request (seconds)
+NYFED_MAX_ATTEMPTS  = 4          # attempts per request (1 + 3 retries)
+NYFED_RETRY_WAITS_S = (2, 5, 10) # wait before retry 1, 2, 3 (seconds)
+NYFED_RETRY_STATUS  = (403, 429) # retried HTTP statuses (plus all 5xx)
+
 # ── Treasury.gov gap-fill (Sprint H1) ─────────────────────────────────────────
-# FRED is the primary source. FRED publishes the DGS* series with a lag of
-# roughly one business day, so after the FRED fetch any missing recent dates
-# (and NaN tenors on FRED's last date) are filled from the Treasury.gov Daily
-# Par Yield Curve CSV — the same underlying data FRED republishes.
-# Since Sprint H3 the finished frame is cached (data/rates_cache.py): cached
-# 'treasury' cells are kept (Treasury yields are final) and only validated
-# against FRED; 'ffill' cells are replaced as soon as FRED has a value.
+# Since Sprint H5 Treasury.gov's Daily Par Yield Curve CSV is the PRIMARY
+# source for the 10 tenors (FRED's DGS* series republish it with a ~1 business
+# day lag). FRED fills only dates/cells Treasury cannot supply (e.g. 30Yr
+# before 2006-02-09, when no 30-year was issued) and is the cross-check:
+# any tenor differing by > OVERLAP_TOLERANCE → Treasury kept, WARNING + alert.
 TREASURY_CSV_URL_TEMPLATE = (
     'https://home.treasury.gov/resource-center/data-chart-center/'
     'interest-rates/daily-treasury-rates.csv/{year}/all'
@@ -83,16 +93,19 @@ TREASURY_TIMEOUT_S        = 15       # connect / per-read timeout (seconds)
 TREASURY_REQUEST_DEADLINE_S = 60     # total wall-clock limit per CSV download
                                      # (seconds); expiry = one failed attempt
 TREASURY_MAX_ATTEMPTS     = 3        # attempts per CSV download, exponential backoff
-TREASURY_PUBLISH_HOUR_ET  = 16       # before 16:00 ET, today's curve is not expected yet
-OVERLAP_CHECK_DAYS        = 3        # last N dates present in both sources are compared
-OVERLAP_TOLERANCE         = 0.00005  # 0.5 bp in decimal — larger diff → WARNING + alert
+TREASURY_YEAR_GAP_S       = 1.0      # pause between yearly CSV downloads (rebuild)
+TREASURY_PUBLISH_HOUR_ET  = 18       # hour (ET, 0-23): before 18:00 on a business day the
+                                     # previous business day is the expected last date;
+                                     # today's curve is still used if Treasury has posted it
+OVERLAP_TOLERANCE         = 0.00005  # 0.5 bp in decimal — Treasury vs FRED cross-check
+                                     # (every date both have in this run's FRED
+                                     # fetch); larger diff → WARNING + alert
 
-# ── Per-cell merge: FRED → Treasury → limited ffill (Sprint H2) ──────────────
-# Applied only to the last GAPFILL_LOOKBACK_BDAYS business days (plus any dates
-# after FRED's last date); older rows are never modified.
+# ── Per-cell merge: Treasury / NY Fed → FRED → limited ffill (H2, H5 order) ──
+# The ffill rules apply only to the last GAPFILL_LOOKBACK_BDAYS business days
+# (plus any dates after the cache's last date); older rows are never modified.
 GAPFILL_LOOKBACK_BDAYS    = 30   # window (business days back from expected last
-                                 # business day) in which NaN FRED tenors are
-                                 # filled from Treasury
+                                 # business day) in which the ffill rules apply
 MAX_FFILL_TENORS_PER_DATE = 2    # last resort: up to this many tenors per date,
                                  # missing in BOTH sources, may be forward-filled
                                  # 1 day from a real previous value (WARNING +
@@ -458,14 +471,24 @@ def config_validate():
                       f"{FRED_MAX_ATTEMPTS - 1} waits, got {len(FRED_RETRY_WAITS_S)}.")
     if any(not isinstance(w, (int, float)) or w < 0 for w in FRED_RETRY_WAITS_S):
         errors.append(f"FRED_RETRY_WAITS_S ({FRED_RETRY_WAITS_S}) must be >= 0 seconds.")
+    if (isinstance(NYFED_MAX_ATTEMPTS, int)
+            and len(NYFED_RETRY_WAITS_S) != NYFED_MAX_ATTEMPTS - 1):
+        errors.append(f"NYFED_RETRY_WAITS_S needs NYFED_MAX_ATTEMPTS-1 = "
+                      f"{NYFED_MAX_ATTEMPTS - 1} waits, got {len(NYFED_RETRY_WAITS_S)}.")
     for name, val in [('FRED_REQUEST_DEADLINE_S', FRED_REQUEST_DEADLINE_S),
-                      ('TREASURY_REQUEST_DEADLINE_S', TREASURY_REQUEST_DEADLINE_S)]:
+                      ('TREASURY_REQUEST_DEADLINE_S', TREASURY_REQUEST_DEADLINE_S),
+                      ('NYFED_REQUEST_DEADLINE_S', NYFED_REQUEST_DEADLINE_S)]:
         if not isinstance(val, (int, float)) or isinstance(val, bool) or val <= 0:
             errors.append(f"{name} ({val!r}) must be a number of seconds > 0.")
     for name, val in [('FRED_TIMEOUT_S', FRED_TIMEOUT_S),
-                      ('FRED_SERIES_GAP_S', FRED_SERIES_GAP_S)]:
+                      ('FRED_SERIES_GAP_S', FRED_SERIES_GAP_S),
+                      ('NYFED_TIMEOUT_S', NYFED_TIMEOUT_S),
+                      ('TREASURY_YEAR_GAP_S', TREASURY_YEAR_GAP_S)]:
         if not isinstance(val, (int, float)) or val < 0:
             errors.append(f"{name} ({val!r}) must be a number >= 0.")
+    if (not isinstance(TREASURY_PUBLISH_HOUR_ET, int) or isinstance(TREASURY_PUBLISH_HOUR_ET, bool)
+            or not 0 <= TREASURY_PUBLISH_HOUR_ET <= 23):
+        errors.append(f"TREASURY_PUBLISH_HOUR_ET ({TREASURY_PUBLISH_HOUR_ET!r}) must be an int hour 0-23.")
     lo_b, hi_b = RATES_YIELD_BOUNDS
     if not lo_b < hi_b:
         errors.append(f"RATES_YIELD_BOUNDS ({RATES_YIELD_BOUNDS}) must be (low, high), low < high.")

@@ -5,9 +5,10 @@
 # run_daily.py and run_backtest.py to avoid code duplication.
 #
 # Steps:
-#   1. Fetch EOD rates: FRED, then Treasury.gov gap-fill (FRED values always
-#      take precedence — data/fetch_rates.fill_recent_gaps), served from the
-#      incremental rates cache (data/rates_cache.get_rates)
+#   1. Fetch EOD rates: Treasury.gov (tenors) + NY Fed EFFR (FedFunds), FRED as
+#      fallback and cross-check (data/fetch_rates.assemble_rates /
+#      apply_window_rules), served from the incremental rates cache
+#      (data/rates_cache.get_rates)
 #   2. Compute rolling PCA residuals + cumulative variance Series
 #   3. Compute rolling ADF stationarity windows (120/180/252d)
 #   4. Compute rolling KPSS (252d and 180d)
@@ -229,9 +230,9 @@ def build_pipeline_inputs(
     logger.info("Pipeline starting — mode=%s start=%s", mode, start_date)
 
     try:
-        # Step 1: Fetch rates — FRED → Treasury → limited ffill (H2), served
+        # Step 1: Fetch rates — Treasury / NY Fed → FRED → limited ffill (H5), served
         # from the incremental rates cache (H3): only new / unresolved dates are
-        # fetched; FRED cells are never overwritten.
+        # fetched; cached real-source cells are never overwritten.
         logger.info("Step 1: Fetching EOD rates...")
         print("Step 1: Fetching EOD rates...")
         rates_data = get_rates(
@@ -349,7 +350,7 @@ def build_pipeline_inputs(
         }
 
     except StaleDataError:
-        raise   # already logged + alerted in fill_recent_gaps; caller exits cleanly
+        raise   # already logged + alerted in apply_window_rules; caller exits cleanly
     except RatesUnavailableError:
         raise   # clear message already; not wrapped
     except Exception as e:
