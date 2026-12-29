@@ -230,6 +230,13 @@ ROLLING_ADF_WINDOWS      = [120, 180, 252]    # windows computed for level resid
                                               # 120d: display/escalation only
                                               # 180d: exit vote
                                               # 252d: entry gate + exit vote
+ADF_ENGINE               = "numpy"            # rolling ADF (compute_rolling_adf) calculation:
+                                              # "numpy"       — batched QR, same regression,
+                                              #   maxlag rule, AIC lag selection, common sample
+                                              #   and refit as statsmodels adfuller; MacKinnon
+                                              #   p-value from statsmodels; falls back to
+                                              #   adfuller on AIC near-ties / degenerate windows
+                                              # "statsmodels" — adfuller per window (old path)
 ADF_ENTRY_WINDOW         = 252                # entry gate window (changed from 60d)
                                               # 252d → 10/10 tenors TRADEABLE
                                               # 60d was too short (all AVOID for level residuals)
@@ -350,6 +357,8 @@ def config_validate():
 
     if not EXIT_ADF_WINDOWS:
         errors.append("EXIT_ADF_WINDOWS must be non-empty.")
+    if ADF_ENGINE not in ('numpy', 'statsmodels'):
+        errors.append(f"ADF_ENGINE ({ADF_ENGINE!r}) must be 'numpy' or 'statsmodels'.")
     if not set(EXIT_ADF_WINDOWS).issubset(set(ROLLING_ADF_WINDOWS)):
         errors.append(
             f"EXIT_ADF_WINDOWS {EXIT_ADF_WINDOWS} must be a subset of "

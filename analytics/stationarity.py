@@ -39,13 +39,149 @@ import numpy as np
 import pandas as pd
 import warnings
 from statsmodels.tsa.stattools import adfuller, kpss, acf, pacf
+from statsmodels.tsa.adfvalues import mackinnonp
 import config
+
+
+# ── Rolling ADF engines (Sprint H6) ──────────────────────────────────────────
+# "statsmodels": adfuller(window, autolag='AIC') per window (the original path).
+# "numpy"      : the same test, batched over all windows of one series:
+#   regression 'c'; maxlag = min(nobs//2 - 2, ceil(12·(nobs/100)^¼)); lag
+#   selection by AIC over lags 0..maxlag on the common sample (rows maxlag..);
+#   refit at the chosen lag on its own (longer) sample; t-stat of the lagged
+#   level; p-value from statsmodels' mackinnonp(). RSS of every candidate lag
+#   comes from one QR of the full design (prefix property), the refit from one
+#   QR per used-lag group. Columns are scaled to unit norm before each QR (RSS
+#   and the t-stat are scale-invariant), so the degeneracy check is scale-free.
+#   Falls back to adfuller for a window when: values are non-finite or
+#   constant, a design is (near-)collinear (|diag R| < ADF_NUMPY_RANK_TOL),
+#   the best and second-best AIC are within ADF_NUMPY_AIC_TIE_TOL, or the
+#   t-stat is not finite.
+ADF_NUMPY_AIC_TIE_TOL = 1e-9
+ADF_NUMPY_RANK_TOL    = 1e-8
+_ADF_NUMPY_CHUNK      = 512          # windows per batch (memory ≈ chunk × window × 18 × 8 B × 3)
+
+
+def _adf_maxlag(nobs: int, ntrend: int = 1) -> int:
+    """statsmodels adfuller's default maxlag (autolag search upper bound)."""
+    m = int(np.ceil(12.0 * np.power(nobs / 100.0, 1 / 4.0)))
+    return min(nobs // 2 - ntrend - 1, m)
+
+
+def _adfuller_window(window_series):
+    """The original per-window call: (p-value, used lag); (nan, nan) on error."""
+    try:
+        r = adfuller(window_series, autolag='AIC')
+        return r[1], r[2]
+    except Exception:
+        return np.nan, np.nan
+
+
+def _rolling_adf_statsmodels(series: pd.Series, window: int):
+    """Original path: adfuller per window. Returns (pvals, lags) arrays."""
+    pvals, lags = [], []
+    for i in range(window, len(series) + 1):
+        p, lag = _adfuller_window(series.iloc[i - window:i])
+        pvals.append(p)
+        lags.append(lag)
+    return np.asarray(pvals, float), np.asarray(lags, float)
+
+
+def _scaled_qr(X):
+    """QR of X with unit-norm columns. Returns (Q, R, ok) — ok False if degenerate."""
+    norms = np.sqrt(np.einsum('knj,knj->kj', X, X))
+    ok = np.all(norms > 0, axis=1) & np.all(np.isfinite(norms), axis=1)
+    Xs = X / np.where(norms > 0, norms, 1.0)[:, None, :]
+    Q, R = np.linalg.qr(Xs)
+    diag = np.abs(np.diagonal(R, axis1=1, axis2=2))
+    ok &= np.all(diag >= ADF_NUMPY_RANK_TOL, axis=1)
+    return Q, R, ok
+
+
+def _rolling_adf_numpy(series: pd.Series, window: int):
+    """
+    Same results as _rolling_adf_statsmodels (to ~1e-11 in p), batched.
+    Returns (pvals, lags, fallback) arrays; fallback marks windows computed by
+    adfuller.
+    """
+    s = series.to_numpy(dtype=float)
+    K = len(s) - window + 1
+    if K <= 0:
+        return np.empty(0), np.empty(0), np.zeros(0, bool)
+    pvals = np.full(K, np.nan)
+    lags = np.full(K, np.nan)
+    bad = np.zeros(K, bool)
+    m = _adf_maxlag(window)
+    if m < 0:
+        bad[:] = True
+    else:
+        d = np.diff(s)
+        n = window - 1 - m                               # common (selection) sample
+        t = np.arange(m, window - 1)
+        ncol = m + 2                                     # const, level, m lagged diffs
+        cand = np.arange(2, ncol + 1)                    # columns used per candidate lag
+        W = np.lib.stride_tricks.sliding_window_view(s, window)
+        with np.errstate(all='ignore'):
+            for c0 in range(0, K, _ADF_NUMPY_CHUNK):
+                st_ = np.arange(c0, min(K, c0 + _ADF_NUMPY_CHUNK))
+                k = len(st_)
+                Wc = W[st_]
+                bad_c = ~np.all(np.isfinite(Wc), axis=1) | (Wc.max(axis=1) == Wc.min(axis=1))
+
+                # lag selection: one QR, RSS of every column prefix
+                A = st_[:, None] + t[None, :]
+                y = d[A]
+                X = np.stack([np.ones((k, n)), s[A]] + [d[A - j] for j in range(1, m + 1)], axis=2)
+                Q, _, ok = _scaled_qr(X)
+                bad_c |= ~ok
+                c = np.einsum('knj,kn->kj', Q, y)
+                e = y - np.einsum('knj,kj->kn', Q, c)
+                rss_full = np.einsum('kn,kn->k', e, e)
+                tail = np.cumsum((c ** 2)[:, ::-1], axis=1)[:, ::-1]      # Σ_{i≥j} c_i²
+                rss = np.stack([rss_full + (tail[:, L] if L < ncol else 0.0) for L in cand], axis=1)
+                llf = -n / 2 * np.log(2 * np.pi) - n / 2 * np.log(rss / n) - n / 2
+                aic = -2 * llf + 2 * cand[None, :]       # 2·(df_model + k_constant)
+                srt = np.sort(aic, axis=1)
+                bad_c |= ~np.isfinite(srt[:, 0])
+                if aic.shape[1] > 1:
+                    bad_c |= (srt[:, 1] - srt[:, 0]) <= ADF_NUMPY_AIC_TIE_TOL
+                used = cand[np.argmin(aic, axis=1)] - 2
+
+                # refit at the chosen lag on its own sample; t-stat of the level
+                tstat = np.full(k, np.nan)
+                for L in np.unique(used[~bad_c]):
+                    g = np.where((used == L) & ~bad_c)[0]
+                    nn = window - 1 - L
+                    B = st_[g][:, None] + np.arange(L, window - 1)[None, :]
+                    yy = d[B]
+                    XX = np.stack([s[B]] + [d[B - j] for j in range(1, L + 1)]
+                                  + [np.ones((len(g), nn))], axis=2)   # add_trend appends const
+                    q, r, ok2 = _scaled_qr(XX)
+                    qy = np.einsum('knj,kn->kj', q, yy)
+                    beta = np.linalg.solve(r, qy[..., None])[..., 0]           # scaled coefs
+                    ee = yy - np.einsum('knj,kj->kn', q, qy)
+                    sigma2 = np.einsum('kn,kn->k', ee, ee) / (nn - XX.shape[2])
+                    rinv = np.linalg.inv(r)
+                    v00 = np.einsum('kj,kj->k', rinv[:, 0, :], rinv[:, 0, :])  # [(R'R)^-1]_00
+                    tt = beta[:, 0] / np.sqrt(sigma2 * v00)                    # scale-invariant
+                    tstat[g] = np.where(ok2, tt, np.nan)
+                bad_c |= ~np.isfinite(tstat)
+
+                good = np.where(~bad_c)[0]
+                pvals[st_[good]] = [mackinnonp(v, regression='c', N=1) for v in tstat[good]]
+                lags[st_[good]] = used[good]
+                bad[st_] = bad_c
+    for j in np.where(bad)[0]:
+        pvals[j], lags[j] = _adfuller_window(series.iloc[j:j + window])
+    return pvals, lags, bad
 
 
 def compute_rolling_adf(
     residuals_df: pd.DataFrame,
     windows: list = config.ROLLING_ADF_WINDOWS,
     mode: str = config.MODE,
+    engine: str = None,
+    return_details: bool = False,
 ) -> dict:
     """
     Compute rolling ADF p-values across multiple window sizes.
@@ -69,6 +205,12 @@ def compute_rolling_adf(
         252d: entry gate + exit vote (reliable, 10/10 tenors TRADEABLE)
     mode : str
         Data mode label. No branching.
+    engine : str, optional
+        'numpy' | 'statsmodels'. Default: config.ADF_ENGINE (read at call time).
+        Both give the same lags and gate decisions; p-values agree to ~1e-11.
+    return_details : bool
+        If True, also return {window: {'lags': df, 'fallback': df}} (chosen
+        lag per window; True where the numpy engine fell back to adfuller).
 
     Returns
     -------
@@ -76,41 +218,46 @@ def compute_rolling_adf(
         Keys are window sizes (int). Values are pd.DataFrames of ADF p-values,
         indexed by date, columns = config.TENORS.
         Example: {120: df_120d, 180: df_180d, 252: df_252d}
+        With return_details=True: (that dict, details dict).
     """
     tenors = config.TENORS
-    result = {}
+    engine = engine or config.ADF_ENGINE
+    if engine not in ('numpy', 'statsmodels'):
+        raise ValueError(f"engine must be 'numpy' or 'statsmodels', got {engine!r}")
+    result, details = {}, {}
 
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
 
         for window in windows:
-            pvals_by_tenor = {}
+            pvals_by_tenor, lags_by_tenor, fb_by_tenor = {}, {}, {}
 
             for tenor in tenors:
                 series = residuals_df[tenor].dropna()
-                pvals = []
-                roll_dates = []
-
-                for i in range(window, len(series) + 1):
-                    window_series = series.iloc[i - window:i]
-                    try:
-                        result_adf = adfuller(window_series, autolag='AIC')
-                        pvals.append(result_adf[1])
-                    except Exception:
-                        pvals.append(np.nan)
-                    roll_dates.append(series.index[i - 1])
+                roll_dates = series.index[window - 1:]
+                if engine == 'statsmodels':
+                    pvals, lags = _rolling_adf_statsmodels(series, window)
+                    fb = np.zeros(len(pvals), bool)
+                else:
+                    pvals, lags, fb = _rolling_adf_numpy(series, window)
 
                 pvals_by_tenor[tenor] = pd.Series(pvals, index=roll_dates)
+                lags_by_tenor[tenor] = pd.Series(lags, index=roll_dates)
+                fb_by_tenor[tenor] = pd.Series(fb, index=roll_dates)
 
             result[window] = pd.DataFrame(pvals_by_tenor)
+            details[window] = {'lags': pd.DataFrame(lags_by_tenor),
+                               'fallback': pd.DataFrame(fb_by_tenor)}
 
-    print(f"Rolling ADF computed — windows: {windows}")
+    print(f"Rolling ADF computed — windows: {windows} (engine: {engine})")
     for w in windows:
         df = result[w]
+        n_fb = int(details[w]['fallback'].to_numpy().sum())
         print(f"  {w:>3}d: {len(df)} dates  "
-              f"({df.index[0].date()} → {df.index[-1].date()})")
+              f"({df.index[0].date()} → {df.index[-1].date()})"
+              + (f"  [{n_fb} window(s) via adfuller fallback]" if n_fb else ""))
 
-    return result
+    return (result, details) if return_details else result
 
 
 def compute_rolling_kpss(

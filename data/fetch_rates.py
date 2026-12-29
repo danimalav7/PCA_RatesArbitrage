@@ -479,6 +479,15 @@ def early_today(now=None, end_date=None):
 
 # ── Treasury.gov Daily Par Yield Curve CSV ───────────────────────────────────
 _treasury_memo = {}      # year → raw CSV DataFrame | None, for one get_rates() call
+_treasury_session = None
+
+
+def _get_treasury_session() -> requests.Session:
+    global _treasury_session
+    if _treasury_session is None:
+        _treasury_session = requests.Session()
+        _treasury_session.trust_env = False   # no .netrc / proxy env; default headers
+    return _treasury_session
 
 
 def reset_treasury_memo() -> None:
@@ -498,7 +507,7 @@ def _download_treasury_year(year: int):
     n = config.TREASURY_MAX_ATTEMPTS
     for attempt in range(1, n + 1):
         try:
-            resp = _get_bounded(requests.get, url, None, config.TREASURY_TIMEOUT_S,
+            resp = _get_bounded(_get_treasury_session().get, url, None, config.TREASURY_TIMEOUT_S,
                                 config.TREASURY_REQUEST_DEADLINE_S, f"Treasury CSV {year}")
             resp.raise_for_status()
             raw = pd.read_csv(io.StringIO(resp.text))
