@@ -583,7 +583,12 @@ def compute_rolling_acf_horizons(
         Values: int — first lag where ACF crosses below CI.
                 If ACF never crosses within max_lags, returns 20
                 (conservative fallback matching previous static default).
-        First `window` rows: NaN (warmup period).
+        NaN until a full window exists: a date T gets a horizon only
+        when the `window` rows before T all hold a valid residual. The
+        window is counted from each tenor's first valid residual, not
+        from the first rates date, so the PCA warm-up rows (residual
+        NaN) never count toward it. Callers treat NaN as "no horizon"
+        (the backtest engine falls back to 20 days).
         Units: trading days.
     """
     tenors = tenors or config.TENORS
@@ -604,9 +609,10 @@ def compute_rolling_acf_horizons(
 
             for tenor in tenors:
                 series = window_data[tenor].dropna()
-                if len(series) < window // 2:
-                    # Insufficient data — use fallback
-                    result.loc[current_date, tenor] = 20
+                if len(series) < window:
+                    # No full window of residuals yet (PCA warm-up or a
+                    # gap): leave NaN. Counting rows from the first rates
+                    # date would let the warm-up rows into the window.
                     continue
 
                 ci = ci_multiplier / np.sqrt(len(series))
@@ -629,6 +635,9 @@ def compute_rolling_acf_horizons(
 
     print(f"Rolling {window}d ACF horizons computed — "
           f"{len(result.dropna())} valid dates")
+    if result.dropna().empty:
+        print("  No date has a full window of residuals yet.")
+        return result.astype(float)
     print(f"Date range: "
           f"{result.dropna().index[0].date()} → "
           f"{result.dropna().index[-1].date()}")
