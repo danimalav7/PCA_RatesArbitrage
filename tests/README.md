@@ -12,6 +12,7 @@ Opt-in live probe, one request per source (Treasury, NY Fed, FRED keyless CSV):
 |---|---|
 | `test_redaction.py` | API keys never reach the log file, console, tracebacks or alert emails |
 | `test_adf_engine.py` | rolling ADF: numpy engine vs statsmodels (lags, gates, p ≤ 1e-10), AIC-tie and degenerate-window fallbacks, `ADF_ENGINE` validation |
+| `test_acf_horizons.py` | rolling ACF horizons: none before a full 252-residual window (counted from the first valid residual, per tenor), values from then on equal to the previous rule |
 | `test_rates_sources.py` | source order (Treasury / NY Fed → FRED), rates cache, fill rules, staleness, 18:00 ET cutoff, retries and circuit breakers, request hygiene, escalation labels |
 | `test_live.py` | opt-in live probe |
 
