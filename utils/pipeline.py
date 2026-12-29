@@ -37,6 +37,7 @@ from analytics.stationarity import (
 )
 from signals.zscore import compute_zscore
 from data.auction import fetch_auction_calendar
+from utils.redact import redact, install_redaction
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,9 @@ def setup_logging(log_dir: str = 'logs', log_file: str = 'pipeline.log'):
     Creates log_dir if it does not exist.
     File handler: DEBUG level, appends to log_file.
     Console handler: INFO level.
+    Every root handler gets utils.redact.RedactFilter (API keys → REDACTED in
+    messages, exception text and tracebacks); the urllib3 logger is set to
+    WARNING (its DEBUG lines carry full request URLs).
     Format: timestamp | level | module | message
 
     Parameters
@@ -84,6 +88,8 @@ def setup_logging(log_dir: str = 'logs', log_file: str = 'pipeline.log'):
     if not root.handlers:
         root.addHandler(fh)
         root.addHandler(ch)
+    install_redaction(root)
+    logging.getLogger('urllib3').setLevel(logging.WARNING)
 
     logger.info("Logging initialised — file: %s", log_path)
     return log_path
@@ -115,6 +121,8 @@ def send_alert(subject: str, body: str, mode: str = config.MODE):
     import os
     import smtplib
     from email.mime.text import MIMEText
+
+    subject, body = redact(subject), redact(body)
 
     required = [
         'ALERT_EMAIL_FROM',
@@ -149,7 +157,7 @@ def send_alert(subject: str, body: str, mode: str = config.MODE):
             server.sendmail(from_addr, [to_addr], msg.as_string())
         logger.info("Alert sent: %s", full_subject)
     except Exception as e:
-        logger.error("Alert send failed: %s", str(e))
+        logger.error("Alert send failed: %s", redact(e))
 
 
 def parse_cache_args(description: str, argv=None) -> str:
